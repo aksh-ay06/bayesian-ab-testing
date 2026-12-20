@@ -9,6 +9,8 @@ from explab.stats import (
     beta_posterior,
     compare_binary,
     lognormal_mean_draws,
+    loss_threshold,
+    newcombe_diff_ci,
     revenue_per_user_draws,
     two_proportion_ztest,
     wald_diff_ci,
@@ -105,3 +107,25 @@ def test_peeking_inflates_false_positives():
     assert np.all(np.diff(fpr) >= 0)  # cumulative: can only go up
     assert res["fpr_pvalue_single_look"] < 0.10
     assert fpr[-1] > res["fpr_pvalue_single_look"]
+
+
+def test_newcombe_matches_published_example():
+    # Newcombe (1998), Table II example: 56/70 vs 48/80, method 10 gives 0.0524 to 0.3339
+    lo, hi = newcombe_diff_ci(48, 80, 56, 70)
+    assert lo == pytest.approx(0.0524, abs=5e-4)
+    assert hi == pytest.approx(0.3339, abs=5e-4)
+
+
+def test_newcombe_stays_inside_bounds_with_zero_events():
+    lo, hi = newcombe_diff_ci(0, 200, 3, 200)
+    assert -1 <= lo < 0 < hi <= 1
+
+
+def test_lift_median_is_below_mean_for_skewed_posterior():
+    summary, _, _ = compare_binary(5, 1000, 13, 1000, rng=np.random.default_rng(7))
+    assert summary.rel_lift_median < summary.rel_lift_mean
+
+
+def test_loss_threshold_does_not_depend_on_prior():
+    # Same data, so the same threshold: the function never sees the prior
+    assert loss_threshold(5, 1000, 0.05) == pytest.approx(0.05 * 6 / 1002)

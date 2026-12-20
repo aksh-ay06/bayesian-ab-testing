@@ -14,9 +14,10 @@ from explab.stats import (
     BetaPrior,
     NIGPrior,
     compare_binary,
+    loss_threshold as accept_threshold,
+    newcombe_diff_ci,
     revenue_per_user_draws,
     two_proportion_ztest,
-    wald_diff_ci,
     welch_ttest,
 )
 
@@ -114,10 +115,11 @@ x_a, n_a = int(sample_a[metric].sum()), len(sample_a)
 x_b, n_b = int(sample_b[metric].sum()), len(sample_b)
 
 summary, draws_a, draws_b = compare_binary(x_a, n_a, x_b, n_b, prior=prior, rng=rng)
-loss_threshold = tolerance / 100 * summary.rate_a_mean
+# Fixed from the data alone, so changing the prior never moves the bar it is judged against.
+loss_threshold = accept_threshold(x_a, n_a, tolerance / 100)
 _, p_value = two_proportion_ztest(x_a, n_a, x_b, n_b)
 p_value = float(p_value)
-ci_lo, ci_hi = wald_diff_ci(x_a, n_a, x_b, n_b)
+ci_lo, ci_hi = newcombe_diff_ci(x_a, n_a, x_b, n_b)
 
 # Full-data answer, treated as the truth in the simulations.
 pop_a = data.arm_frame(df, control)[metric].to_numpy()
@@ -207,12 +209,13 @@ with tab_read:
         "Bayesian (Beta-Binomial)": [
             f"{pct(summary.prob_b_beats_a, 1)} probability it is",
             f"{100 * summary.abs_diff_ci[0]:+.3f} to {100 * summary.abs_diff_ci[1]:+.3f} (95% credible)",
+            f"median {100 * summary.rel_lift_median:+.0f}%, 95% range "
             f"{100 * summary.rel_lift_ci[0]:+.0f}% to {100 * summary.rel_lift_ci[1]:+.0f}%",
             "Ship" if ship else ("Keep control" if keep else "Keep testing"),
         ],
         "Frequentist (z-test)": [
             f"p = {p_value:.3f}",
-            f"{100 * ci_lo:+.3f} to {100 * ci_hi:+.3f} (95% confidence)",
+            f"{100 * ci_lo:+.3f} to {100 * ci_hi:+.3f} (95% Newcombe interval)",
             "n/a",
             "Significant at 5%" if p_value < 0.05 else "Not significant: no decision",
         ],
@@ -244,48 +247,69 @@ def run_size_study(control, treatment, metric, prior_ab, loss_threshold, reps, s
 with tab_size:
     st.markdown(
         "Re-run the experiment 200 times at each size, each time drawing fresh users from the real "
-        "arms. How often does each rule tell you to ship the treatment?"
+        "arms. How often does each rule tell you to ship the treatment? The left chart uses the "
+        "real treatment; the right one compares control with control, where **every ship is a "
+        "mistake**. A rule is only as good as both charts together."
     )
-    full_threshold = tolerance / 100 * true_a
-    study = run_size_study(control, treatment, metric, (prior.a, prior.b), full_threshold, 200, int(seed))
-    rates = study.groupby("n")[["freq_ship_b", "prob_ship_b", "loss_ship_b_rule"]].mean().reset_index()
+    full_threshold = accept_threshold(int(pop_a.sum()), len(pop_a), tolerance / 100)
     rules = [
         ("freq_ship_b", "p < 0.05 and treatment ahead", "p"),
         ("prob_ship_b", "P(treatment better) > 97.5%", "prob"),
         ("loss_ship_b_rule", f"Expected loss < {tolerance}% of control", "loss"),
     ]
-    fig = go.Figure()
-    for col, label, key in rules:
-        fig.add_trace(go.Scatter(
-            x=rates["n"], y=100 * rates[col], name=label, mode="lines+markers",
-            line=dict(color=RULE_COLORS[key], width=2, dash=RULE_DASH[key]),
-            marker=dict(size=8, line=dict(color="white", width=2)),
-            hovertemplate=f"{label}: %{{y:.0f}}%<extra></extra>",
-        ))
-    fig.update_xaxes(type="log", tickvals=rates["n"], ticktext=[f"{n:,}" for n in rates["n"]])
-    fig.update_yaxes(range=[0, 102])
-    show_chart(style(fig, "Users per arm", "Experiments that ship the treatment (%)", 380))
+    rule_cols = [c for c, _, _ in rules]
+
+    def ship_chart(rates: pd.DataFrame, y_title: str) -> go.Figure:
+        fig = go.Figure()
+        for col, label, key in rules:
+            fig.add_trace(go.Scatter(
+                x=rates["n"], y=100 * rates[col], name=label, mode="lines+markers",
+                line=dict(color=RULE_COLORS[key], width=2, dash=RULE_DASH[key]),
+                marker=dict(size=8, line=dict(color="white", width=2)),
+                hovertemplate=f"{label}: %{{y:.0f}}%<extra></extra>",
+            ))
+        fig.update_xaxes(type="log", tickvals=rates["n"], ticktext=[f"{n:,}" for n in rates["n"]])
+        fig.update_yaxes(range=[0, 102])
+        return style(fig, "Users per arm", y_title, 400)
+
+    real = run_size_study(control, treatment, metric, (prior.a, prior.b), full_threshold, 200, int(seed))
+    null = run_size_study(control, control, metric, (prior.a, prior.b), full_threshold, 200, int(seed) + 1)
+    real_rates = real.groupby("n")[rule_cols].mean().reset_index()
+    null_rates = null.groupby("n")[rule_cols].mean().reset_index()
 
     truth = "better" if true_b > true_a else "worse"
+    left, right = st.columns(2)
+    with left:
+        st.subheader(f"Real treatment ({truth} on all users)")
+        show_chart(ship_chart(real_rates, "Experiments that ship the treatment (%)"))
+    with right:
+        st.subheader("No real effect (control vs control)")
+        show_chart(ship_chart(null_rates, "Experiments that ship anyway (%)"))
+
     _, p_full = two_proportion_ztest(pop_a.sum(), len(pop_a), pop_b.sum(), len(pop_b))
     st.markdown(
         f"**Full-data answer:** the treatment's {data.METRICS[metric].lower()} rate is "
-        f"{pct(true_b)} against {pct(true_a)}, so it is **{truth}** "
-        f"({100 * (true_b - true_a):+.2f} pp, p = {float(p_full):.1g} on all users). "
-        + ("Higher lines are better here: they find the real win sooner."
+        f"{pct(true_b)} against {pct(true_a)} ({100 * (true_b - true_a):+.2f} pp, "
+        f"p = {float(p_full):.1g} on all users). "
+        + ("On the left, higher lines find the real win sooner."
            if true_b > true_a else
-           "Every ship here is a mistake, so lower lines are better.")
+           "The treatment is worse, so on the left every ship is a mistake too.")
     )
     st.markdown(
-        "**How to read it.** The p-value rule only acts on a significant result, so at small sizes "
-        "it mostly says nothing. The expected-loss rule weighs *how much* a wrong call costs, not "
-        "just whether one is possible, so it can ship earlier when the downside is small. That is "
-        "a business choice set by the loss you'd accept, not a free lunch: raise the tolerance and "
-        "it ships more often, including when it shouldn't."
+        "**How to read it.** With matched error rates, the p-value and the probability threshold "
+        "make nearly the same calls. The expected-loss rule ships a real winner with far less "
+        "data, and the right chart shows the price: it also ships changes that do nothing, and "
+        "more often as the sample grows, because a change that does nothing costs nothing. "
+        "Whether that is acceptable depends on what shipping costs you, so the tolerance in the "
+        "sidebar is a business decision, not a statistical one."
     )
     with st.expander("Table view"):
-        st.dataframe((rates.set_index("n") * 100).round(1).rename(columns={c: l for c, l, _ in rules}),
-                     use_container_width=True)
+        names = {c: l for c, l, _ in rules}
+        st.dataframe(pd.concat(
+            {"Real treatment": (real_rates.set_index("n") * 100).round(1).rename(columns=names),
+             "No real effect": (null_rates.set_index("n") * 100).round(1).rename(columns=names)},
+            axis=1,
+        ), use_container_width=True)
 
 # ---------------------------------------------------------------------------
 # Tab 3: peeking
@@ -331,10 +355,9 @@ with tab_peek:
         f"of the time. Checking {looks} times and stopping at the first significant result, it is "
         f"wrong {pct(peek['fpr_pvalue_peeking'][-1], 0)} of the time.\n\n"
         "**Being Bayesian does not fix this on its own.** A fixed '97.5% probability' threshold (the same error rate as p < 0.05 on one look) also "
-        "fires more often the more you look. What the Bayesian setup gives you is a stopping rule "
-        "tied to cost: in an A/A test, shipping either arm costs nothing, and the expected-loss rule "
-        "knows that. Error rates under peeking still need a planned number of looks or a sequential "
-        "design."
+        "fires more often the more you look. If you need a guaranteed false-positive rate while "
+        "checking repeatedly, plan the number of looks in advance or use a sequential design "
+        "(alpha spending, always-valid p-values)."
     )
     with st.expander("Table view"):
         st.dataframe(pd.DataFrame({
@@ -401,14 +424,13 @@ with tab_prior:
     rows = []
     for name, pr in candidates:
         s, _, _ = compare_binary(x_a, n_a, x_b, n_b, prior=pr, rng=np.random.default_rng(int(seed)))
-        thr = tolerance / 100 * s.rate_a_mean
         rows.append({
             "Prior": name,
             "P(treatment better)": s.prob_b_beats_a,
-            "Lift (posterior mean)": s.rel_lift_mean,
+            "Lift (posterior median)": s.rel_lift_median,
             "Expected loss if shipped (pp)": 100 * s.expected_loss_ship_b,
-            "Decision": "Ship" if s.expected_loss_ship_b < thr
-            else ("Keep control" if s.expected_loss_keep_a < thr else "Keep testing"),
+            "Decision": "Ship" if s.expected_loss_ship_b < loss_threshold
+            else ("Keep control" if s.expected_loss_keep_a < loss_threshold else "Keep testing"),
         })
     table = pd.DataFrame(rows)
     fig = go.Figure(go.Bar(
@@ -422,15 +444,19 @@ with tab_prior:
     show_chart(style(fig, "P(treatment better) (%)", "", 300))
     st.dataframe(
         table.style.format({
-            "P(treatment better)": "{:.1%}", "Lift (posterior mean)": "{:+.1%}",
+            "P(treatment better)": "{:.1%}", "Lift (posterior median)": "{:+.1%}",
             "Expected loss if shipped (pp)": "{:.4f}",
         }),
         hide_index=True, use_container_width=True,
     )
     st.caption(
-        f"'Past rate' is {default_mean}%, a plausible figure for a retailer's e-mail "
-        f"{data.METRICS[metric].lower()}, set before looking at this test. Stronger priors shrink both arms "
-        "toward the same rate, so they shrink the lift toward zero."
+        f"'Past rate' is {default_mean}%, an illustrative benchmark for retail e-mail "
+        f"{data.METRICS[metric].lower()}. It was not estimated from independent past campaigns, so "
+        "read these rows as a stress test, not as an informed prior; in a real analysis it would "
+        "come from earlier campaigns. Every row is judged against the same loss threshold "
+        f"({100 * loss_threshold:.3f} pp). Stronger priors shrink both arms toward the same rate, "
+        "so they shrink the lift toward zero. The empirical-Bayes row uses this test's own pooled "
+        "rate, so it uses the data twice."
     )
 
 st.divider()

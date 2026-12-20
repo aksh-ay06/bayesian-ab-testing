@@ -1,8 +1,8 @@
 """Repeated-experiment simulations that resample the real Hillstrom users.
 
-The full arm (about 21k users) is treated as the population. Each simulated
-experiment draws a smaller sample from it, so the "true" effect is the full-data
-effect and we can count how often each decision rule gets it right.
+Each full arm (about 21k users) fixes the "true" rate for that arm. The sample-size
+study draws every simulated experiment fresh from those rates, so the true effect is the
+full-data effect and we can count how often each decision rule gets it right.
 """
 
 from __future__ import annotations
@@ -25,17 +25,18 @@ def sample_size_study(
 ) -> pd.DataFrame:
     """For each per-arm sample size, run `reps` experiments and record each rule's call.
 
-    pop_a / pop_b are 0/1 outcome arrays for the full arms. Sampling n users without
-    replacement from a 0/1 population makes the success count hypergeometric, so we
-    draw counts directly instead of materialising samples.
+    pop_a / pop_b are 0/1 outcome arrays for the full arms; their means are the true
+    rates. Each experiment's success counts are drawn as Binomial(n, true rate). This is
+    sampling new users from the same process, not re-drawing the same 21k people: with
+    a finite pool, two large samples from one arm would overlap almost entirely and
+    look far more alike than two real experiments would.
     """
-    ka, kb = int(pop_a.sum()), int(pop_b.sum())
-    na_pop, nb_pop = len(pop_a), len(pop_b)
+    rate_a, rate_b = float(np.mean(pop_a)), float(np.mean(pop_b))
     rows = []
     for n in sizes:
-        n_a, n_b = min(n, na_pop), min(n, nb_pop)
-        x_a = rng.hypergeometric(ka, na_pop - ka, n_a, size=reps)
-        x_b = rng.hypergeometric(kb, nb_pop - kb, n_b, size=reps)
+        n_a = n_b = n
+        x_a = rng.binomial(n_a, rate_a, size=reps)
+        x_b = rng.binomial(n_b, rate_b, size=reps)
         _, p = two_proportion_ztest(x_a, n_a, x_b, n_b)
         prob, loss_ship, loss_keep = binary_decision_stats_vec(
             x_a, np.full(reps, n_a), x_b, np.full(reps, n_b), prior, draws, rng

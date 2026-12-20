@@ -60,6 +60,7 @@ class BinaryComparison:
     abs_diff_mean: float
     abs_diff_ci: tuple[float, float]
     rel_lift_mean: float
+    rel_lift_median: float  # preferred summary: the lift posterior has a long right tail
     rel_lift_ci: tuple[float, float]
 
 
@@ -98,6 +99,7 @@ def compare_binary(
         abs_diff_mean=float(np.mean(diff)),
         abs_diff_ci=interval(diff),
         rel_lift_mean=float(np.mean(lift)),
+        rel_lift_median=float(np.median(lift)),
         rel_lift_ci=interval(lift),
     )
     return summary, pa, pb
@@ -139,12 +141,46 @@ def two_proportion_ztest(x_a, n_a, x_b, n_b):
     return z, p
 
 
+def wilson_ci(x, n, ci: float = 0.95):
+    """Wilson score interval for a single proportion."""
+    z = stats.norm.ppf(1 - (1 - ci) / 2)
+    p = x / n
+    centre = (p + z**2 / (2 * n)) / (1 + z**2 / n)
+    half = z * np.sqrt(p * (1 - p) / n + z**2 / (4 * n**2)) / (1 + z**2 / n)
+    return float(centre - half), float(centre + half)
+
+
+def newcombe_diff_ci(x_a, n_a, x_b, n_b, ci: float = 0.95):
+    """Newcombe hybrid score interval for p_b - p_a (Newcombe 1998, method 10).
+
+    Unlike the Wald interval it stays sensible with few events, which is exactly the
+    small-sample regime this app is about.
+    """
+    pa, pb = x_a / n_a, x_b / n_b
+    la, ua = wilson_ci(x_a, n_a, ci)
+    lb, ub = wilson_ci(x_b, n_b, ci)
+    d = pb - pa
+    return (
+        float(d - np.sqrt((pb - lb) ** 2 + (ua - pa) ** 2)),
+        float(d + np.sqrt((ub - pb) ** 2 + (pa - la) ** 2)),
+    )
+
+
 def wald_diff_ci(x_a, n_a, x_b, n_b, ci: float = 0.95):
     """Unpooled Wald confidence interval for p_b - p_a."""
     pa, pb = x_a / n_a, x_b / n_b
     se = np.sqrt(pa * (1 - pa) / n_a + pb * (1 - pb) / n_b)
     zcrit = stats.norm.ppf(1 - (1 - ci) / 2)
     return float(pb - pa - zcrit * se), float(pb - pa + zcrit * se)
+
+
+def loss_threshold(x_control: int, n_control: int, tolerance: float) -> float:
+    """The loss we'd accept, as a share of the control rate.
+
+    Uses the flat-prior estimate (x + 1) / (n + 2) so the threshold depends on the data
+    only: changing the prior must not move the goalposts it is judged against.
+    """
+    return tolerance * (x_control + 1) / (n_control + 2)
 
 
 # ---------------------------------------------------------------------------
