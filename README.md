@@ -8,7 +8,7 @@ The question it answers: **when you can't afford 20,000 users per arm, what shou
 decide, and how often will you be wrong?** You shrink the sample, and the app shows how
 a Bayesian decision rule and a classical p-value behave on the same data.
 
-**Live app:** 
+**Live app:** https://bayesian-ab-testing-grhmd7jwctggvwd5eayle9.streamlit.app/
 
 ## The decision, on the full data
 
